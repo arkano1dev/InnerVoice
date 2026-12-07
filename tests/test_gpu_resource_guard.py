@@ -25,6 +25,11 @@ class GPUResourceGuardTests(unittest.TestCase):
                  "gpu_used_mb": None, "gpu_total_mb": None}
         self.assertFalse(guard.check_gpu_admission(stats))
 
+    def test_denies_when_cgroup_headroom_is_unknown(self):
+        stats = {"host_available_mb": 12000, "container_available_mb": None,
+                 "gpu_used_mb": None, "gpu_total_mb": None}
+        self.assertFalse(guard.check_gpu_admission(stats))
+
     def test_denies_when_global_rocm_memory_is_low(self):
         stats = {"host_available_mb": 12000, "container_available_mb": 2048,
                  "gpu_used_mb": 7000, "gpu_total_mb": 8192}
