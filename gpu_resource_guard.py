@@ -60,7 +60,10 @@ def check_gpu_admission(stats, min_host_available_mb=8192,
                        host_free, min_host_available_mb)
         return False
     container_free = stats.get("container_available_mb")
-    if container_free is not None and container_free < min_cgroup_available_mb:
+    if container_free is None:
+        logger.error("GPU admission denied: cgroup memory headroom could not be measured")
+        return False
+    if container_free < min_cgroup_available_mb:
         logger.warning("GPU admission denied: container headroom %s MiB < %s MiB",
                        container_free, min_cgroup_available_mb)
         return False
