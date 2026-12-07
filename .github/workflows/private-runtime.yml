@@ -1,7 +1,7 @@
 name: Private Docker runtime
 on:
   push:
-    branches: [main, refactor/private-voice-gateway]
+    branches: [main, refactor/private-voice-gateway, stability/rocm-gpu-guardrails]
   pull_request:
     branches: [main]
 permissions:
@@ -12,6 +12,10 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Test ROCm resource admission logic and Python syntax
+        run: |
+          python3 -m unittest tests/test_gpu_resource_guard.py
+          python3 -m py_compile gpu_resource_guard.py whisper/whisper_server.py bin/innervoice
       - name: Test the private stack with synthetic audio
         run: |
           if [ "$(wc -l < /proc/swaps)" -eq 1 ]; then
