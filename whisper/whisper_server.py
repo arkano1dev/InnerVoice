@@ -8,6 +8,7 @@ import logging
 import threading
 from flask import Flask, request, jsonify
 from private_memory import require_private_memory
+from gpu_resource_guard import check_gpu_admission, get_resource_stats, get_vram_stats
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -148,85 +149,14 @@ def get_model():
     return _model
 
 
-def get_vram_stats():
-    """Return global ROCm memory usage when rocm-smi exposes it.
-
-    Do not substitute PyTorch allocated memory here: it is process-local and
-    cannot represent other GPU clients. On APUs, system RAM is the shared
-    graphics-memory pool, so host MemAvailable is the authoritative fallback.
-    """
-    try:
-        result = subprocess.run(
-            ["rocm-smi", "--showmemuse"],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
-        if result.returncode == 0:
-            import re
-            for line in result.stdout.splitlines():
-                match = re.search(r"(\d+)\s*MiB\s*/\s*(\d+)\s*MiB", line, re.I)
-                if match:
-                    return int(match.group(1)), int(match.group(2))
-    except (OSError, subprocess.SubprocessError) as error:
-        logger.debug("Global ROCm memory query unavailable: %s", error)
-    return None, None
-
-
-def get_resource_stats():
-    """Read host and container memory headroom without initializing another GPU context."""
-    stats = {"host_available_mb": None, "container_available_mb": None,
-             "gpu_used_mb": None, "gpu_total_mb": None}
-    try:
-        with open("/proc/meminfo", encoding="ascii") as stream:
-            for line in stream:
-                if line.startswith("MemAvailable:"):
-                    stats["host_available_mb"] = int(line.split()[1]) // 1024
-                    break
-    except (OSError, ValueError, IndexError):
-        pass
-    try:
-        root = "/sys/fs/cgroup/"
-        with open(root + "memory.max", encoding="ascii") as stream:
-            limit = stream.read().strip()
-        with open(root + "memory.current", encoding="ascii") as stream:
-            current = int(stream.read().strip())
-        if limit != "max":
-            stats["container_available_mb"] = max(0, (int(limit) - current) // (1024 * 1024))
-    except (OSError, ValueError):
-        pass
-    used, total = get_vram_stats()
-    stats["gpu_used_mb"], stats["gpu_total_mb"] = used, total
-    return stats
-
-
 def check_vram_available():
-    """Admission guard for shared-memory APUs and discrete ROCm GPUs.
-
-    Unknown global VRAM is not treated as zero usage. On an APU the graphics
-    allocation is backed by host RAM; require reliable host and cgroup
-    headroom instead. If host memory cannot be measured, fail closed.
-    """
-    stats = get_resource_stats()
-    host_free = stats["host_available_mb"]
-    if host_free is None:
-        logger.error("GPU admission denied: host MemAvailable could not be read")
-        return False
-    if host_free < MIN_HOST_AVAILABLE_MB:
-        logger.warning("GPU admission denied: host available RAM %s MiB < %s MiB",
-                       host_free, MIN_HOST_AVAILABLE_MB)
-        return False
-    container_free = stats["container_available_mb"]
-    if container_free is not None and container_free < MIN_CGROUP_AVAILABLE_MB:
-        logger.warning("GPU admission denied: container headroom %s MiB < %s MiB",
-                       container_free, MIN_CGROUP_AVAILABLE_MB)
-        return False
-    used, total = stats["gpu_used_mb"], stats["gpu_total_mb"]
-    if used is not None and total is not None and total - used < VRAM_THRESHOLD_FREE_MB:
-        logger.warning("GPU admission denied: ROCm free memory %s MiB < %s MiB",
-                       total - used, VRAM_THRESHOLD_FREE_MB)
-        return False
-    if used is None:
-        logger.info("ROCm global VRAM stats unavailable; using shared host/cgroup RAM guard")
-    return True
+    """Check host/cgroup headroom and global ROCm memory when available."""
+    return check_gpu_admission(
+        get_resource_stats(),
+        min_host_available_mb=MIN_HOST_AVAILABLE_MB,
+        min_cgroup_available_mb=MIN_CGROUP_AVAILABLE_MB,
+        min_rocm_free_mb=VRAM_THRESHOLD_FREE_MB,
+    )
 
 
 
