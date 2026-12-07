@@ -1,5 +1,6 @@
 *
 !private_memory.py
+!gpu_resource_guard.py
 !bot/
 bot/*
 !bot/requirements-bot.txt
