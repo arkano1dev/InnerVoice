@@ -449,16 +449,17 @@ def image_labels(image):
 
 def prepare_worker_image(image, image_id):
     memory_label = "io.github.arkano1dev.innervoice.private-memory"
-    if image_labels(image_id).get(memory_label) == "1":
-        return image
-
     dockerfile = "whisper/Dockerfile.private-memory"
     inputs = [image_id.encode()]
-    for path in (dockerfile, "whisper/whisper_server.py", "private_memory.py"):
+    for path in (dockerfile, "whisper/whisper_server.py", "private_memory.py", "gpu_resource_guard.py"):
         inputs.append((REPO / path).read_bytes())
     fingerprint = hashlib.sha256(b"\0".join(inputs)).hexdigest()
     cache_label = f"{memory_label}-input"
     upgraded = f"innervoice-worker:private-memory-{fingerprint}"
+    # A previous wrapper label alone is insufficient: rebuild when any guarded
+    # worker source changes, even if the base image was wrapped in an older release.
+    if image_labels(image_id).get(cache_label) == fingerprint:
+        return image
     if image_labels(upgraded).get(cache_label) == fingerprint:
         return upgraded
 
