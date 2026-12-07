@@ -8,6 +8,7 @@ import logging
 import threading
 from flask import Flask, request, jsonify
 from private_memory import require_private_memory
+from gpu_resource_guard import check_gpu_admission, get_resource_stats, get_vram_stats
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -15,7 +16,9 @@ logger = logging.getLogger(__name__)
 
 model_size = os.getenv("WHISPER_MODEL", "medium")
 engine = os.environ.get("WHISPER_ENGINE", "openai-whisper")
-device = os.getenv("WHISPER_DEVICE","cuda")
+device = os.getenv("WHISPER_DEVICE", "cuda").strip().lower()
+if device != "cuda":
+    raise RuntimeError("This ROCm production worker requires GPU inference; CPU fallback is disabled")
 weights = os.environ.get("WHISPER_LOCAL_WEIGHTS")
 if not weights or not os.path.exists(weights):
     raise ValueError("Mount a trusted local model and configure WHISPER_LOCAL_WEIGHTS")
@@ -40,10 +43,13 @@ class FasterEngine:
         return dict(text="".join(p["text"] for p in segments),segments=segments)
 
 
-VRAM_THRESHOLD_FREE_MB = int(os.getenv("VRAM_THRESHOLD_FREE_MB", "2048"))
+VRAM_THRESHOLD_FREE_MB = int(os.getenv("VRAM_THRESHOLD_FREE_MB", "1536"))
+MIN_HOST_AVAILABLE_MB = int(os.getenv("IV_MIN_HOST_AVAILABLE_MB", "8192"))
+MIN_CGROUP_AVAILABLE_MB = int(os.getenv("IV_MIN_CGROUP_AVAILABLE_MB", "512"))
 MODEL_PRELOAD = os.getenv("MODEL_PRELOAD", "false").lower() in ("1", "true", "yes")
 USE_FP16 = os.getenv("WHISPER_FP16", "true").lower() in ("1", "true", "yes")  # fp16 reduces VRAM for medium
-USE_TORCH_COMPILE = os.getenv("WHISPER_TORCH_COMPILE", "true").lower() in ("1", "true", "yes")  # PyTorch 2+ compile for ROCm speedup
+# torch.compile can substantially increase transient RAM use and is not used by Faster-Whisper.
+USE_TORCH_COMPILE = os.getenv("WHISPER_TORCH_COMPILE", "false").lower() in ("1", "true", "yes")
 BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "1"))  # 1=greedy (fast), 5=default (slower, better accuracy)
 CONDITION_ON_PREVIOUS = os.getenv("WHISPER_CONDITION_ON_PREVIOUS_TEXT", "false").lower() in ("1", "true", "yes")
 
@@ -96,7 +102,8 @@ def get_model():
                 ) from _model_load_error
 
         try:
-            logger.info("Loading Whisper model %s (first request or after idle unload)...", model_size)
+            logger.info("Loading Whisper model %s with engine=%s device=%s (lazy GPU load)...",
+                        model_size, engine, device)
             gpu = _probe_gpu() if device=="cuda" else {"available":True}
             if not gpu.get("available"):
                 err = gpu.get("error", "GPU not available")
@@ -107,7 +114,8 @@ def get_model():
             # instead of triggering a HIP OOM during model.to("cuda").
             if not check_vram_available():
                 raise RuntimeError(
-                    f"Cannot load model: GPU/VRAM is busy (free < {VRAM_THRESHOLD_FREE_MB} MiB). "
+                    f"Cannot load model: GPU/shared-memory headroom below configured limits "
+                    f"(host >= {MIN_HOST_AVAILABLE_MB} MiB, ROCm >= {VRAM_THRESHOLD_FREE_MB} MiB when reported). "
                     "Try again when other GPU workloads are idle."
                 )
 
@@ -125,7 +133,7 @@ def get_model():
                     logger.info("Applied torch.compile to Whisper model")
                 except Exception as e:
                     logger.warning("torch.compile failed, using eager: %s", e)
-            logger.info("Loaded Whisper model: %s", model_size)
+            logger.info("Loaded Whisper model: %s | engine=%s | device=%s", model_size, engine, device)
             _last_used_monotonic = time.monotonic()
         except Exception as e:
             _model_load_error = e
@@ -139,51 +147,16 @@ def get_model():
     return _model
 
 
-def get_vram_stats():
-    """Get VRAM usage. Returns (used_mb, total_mb) or (None, None).
-
-    Prefer rocm-smi so we see VRAM usage from *all* processes, not just this one.
-    """
-    # First try rocm-smi (global VRAM across processes)
-    try:
-        result = subprocess.run(
-            ["rocm-smi", "--showmemuse"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            import re
-            # Parse "GPU[0]  Memory: 1234 MiB / 8192 MiB" or similar
-            for line in result.stdout.split("\n"):
-                match = re.search(r"(\d+)\s*MiB\s*/\s*(\d+)\s*MiB", line, re.I)
-                if match:
-                    used = int(match.group(1))
-                    total = int(match.group(2))
-                    return used, total
-    except Exception as e:
-        logger.debug(f"rocm-smi VRAM check: {e}")
-
-    # Fallback: PyTorch (only sees this process)
-    try:
-        import torch
-        if torch.cuda.is_available():
-            used = torch.cuda.memory_allocated() // (1024 * 1024)
-            total = torch.cuda.get_device_properties(0).total_memory // (1024 * 1024)
-            return int(used), int(total)
-    except Exception as e:
-        logger.debug(f"PyTorch VRAM check: {e}")
-
-    return None, None
-
-
 def check_vram_available():
-    """Return True if enough VRAM is free (threshold from VRAM_THRESHOLD_FREE_MB)."""
-    used_mb, total_mb = get_vram_stats()
-    if used_mb is None or total_mb is None:
-        return True  # Unknown, allow attempt
-    free_mb = total_mb - used_mb
-    return free_mb >= VRAM_THRESHOLD_FREE_MB
+    """Check host/cgroup headroom and global ROCm memory when available."""
+    return check_gpu_admission(
+        get_resource_stats(),
+        min_host_available_mb=MIN_HOST_AVAILABLE_MB,
+        min_cgroup_available_mb=MIN_CGROUP_AVAILABLE_MB,
+        min_rocm_free_mb=VRAM_THRESHOLD_FREE_MB,
+        shared_gpu_memory=os.getenv("IV_SHARED_GPU_MEMORY", "false").lower() in ("1", "true", "yes"),
+    )
+
 
 
 def _gpu_cache_clear():
@@ -312,7 +285,8 @@ def can_transcribe():
 @app.route("/health", methods=["GET"])
 def health():
     """Health check with optional GPU/VRAM stats (only after model loaded to avoid GPU init at startup)."""
-    resp = {"status": "healthy", "model": model_size, "engine": engine, "profile":os.getenv("PROFILE_REVISION")}
+    resp = {"status": "healthy", "model": model_size, "engine": engine, "device": device,
+            "profile": os.getenv("PROFILE_REVISION"), "resources": get_resource_stats()}
     if _model is not None:
         used_mb, total_mb = get_vram_stats()
         if used_mb is not None and total_mb is not None:
@@ -326,7 +300,8 @@ def health():
 def gpu_check():
     """Diagnostic: minimal GPU probe without loading the full model. Use to verify ROCm/HIP before first transcribe."""
     probe = _probe_gpu()
-    return jsonify({"gpu": probe, "model_loaded": _model is not None})
+    return jsonify({"gpu": probe, "model_loaded": _model is not None,
+                    "resources": get_resource_stats(), "admission": check_vram_available()})
 
 
 def _unload_model_if_idle():

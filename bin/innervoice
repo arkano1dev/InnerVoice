@@ -41,7 +41,7 @@ DEFAULT = {"deployment":{"version":1,"engine":ENGINES[0],"bind":"","allowed_netw
            "validation":{"retained_terms":""},
            "benchmark":{"repeats":3,"warm_rtf_limit":1.0},
            "bot.defaults":{"ui_language":"es","language":"es","mode":"full","show_stats":True,"timestamps":False},
-           **{e:{"image":"","weights":"","digest":"","model":"medium","image_id":"","fp16":True,"beam":1,"previous_text":False,"compile":True,"idle_seconds":900} for e in ENGINES}}
+           **{e:{"image":"","weights":"","digest":"","model":"medium","image_id":"","fp16":True,"beam":1,"previous_text":False,"compile":False,"idle_seconds":300} for e in ENGINES}}
 
 
 def atomic(path,data):
@@ -377,7 +377,9 @@ def env(cfg):
                 IV_IMAGE=p["image"],IV_WEIGHTS=p["weights"],IV_MODEL=p["model"],IV_DIGEST=p["digest"],
                 IV_ACCESS_DIR=str(HOME/"gateway-access"),IV_SOCKET_DIR=str(HOME/"telegram-socket"),
                 IV_DATA=d["data"],IV_SECRETS=d["secrets"],IV_BOT=json.dumps(cfg["bot.defaults"]),
-                IV_REVISION=hashlib.sha256(json.dumps([p,d["engine"],cfg["validation"],"decoder-v1"],sort_keys=True).encode()).hexdigest())
+                IV_MIN_HOST_AVAILABLE_MB=os.environ.get("IV_MIN_HOST_AVAILABLE_MB","8192"),
+                IV_MIN_CGROUP_AVAILABLE_MB=os.environ.get("IV_MIN_CGROUP_AVAILABLE_MB","768"),
+                IV_REVISION=hashlib.sha256(json.dumps([p,d["engine"],cfg["validation"],"decoder-v2-rocm-guard"],sort_keys=True).encode()).hexdigest())
 
 
 def compose(cfg,*args,capture=False,allowed_networks=None,timeout=None,worker_image=None):
@@ -406,6 +408,9 @@ def compose(cfg,*args,capture=False,allowed_networks=None,timeout=None,worker_im
 
 
 def verify_worker_gpu(cfg):
+    # The selected engine and CUDA/HIP path must agree with the operator profile.
+    if cfg["deployment"]["engine"] != "faster-whisper":
+        raise ValueError("This stability profile requires the existing Faster-Whisper engine.")
     # Run outside Gunicorn so a native runtime crash cannot kill its worker.
     probe = "import torch; assert torch.ones(8, device='cuda').tolist() == [1.0] * 8"
     try:
@@ -444,16 +449,17 @@ def image_labels(image):
 
 def prepare_worker_image(image, image_id):
     memory_label = "io.github.arkano1dev.innervoice.private-memory"
-    if image_labels(image_id).get(memory_label) == "1":
-        return image
-
     dockerfile = "whisper/Dockerfile.private-memory"
     inputs = [image_id.encode()]
-    for path in (dockerfile, "whisper/whisper_server.py", "private_memory.py"):
+    for path in (dockerfile, "whisper/whisper_server.py", "private_memory.py", "gpu_resource_guard.py"):
         inputs.append((REPO / path).read_bytes())
     fingerprint = hashlib.sha256(b"\0".join(inputs)).hexdigest()
     cache_label = f"{memory_label}-input"
     upgraded = f"innervoice-worker:private-memory-{fingerprint}"
+    # A previous wrapper label alone is insufficient: rebuild when any guarded
+    # worker source changes, even if the base image was wrapped in an older release.
+    if image_labels(image_id).get(cache_label) == fingerprint:
+        return image
     if image_labels(upgraded).get(cache_label) == fingerprint:
         return upgraded
 
