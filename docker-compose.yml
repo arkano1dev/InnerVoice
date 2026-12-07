@@ -49,10 +49,11 @@ services:
     ulimits:
       core: 0
     cgroup: private
-    mem_limit: 5G
-    memswap_limit: 5G
+    # APU graphics memory is shared with host RAM; reserve most host memory for the desktop.
+    mem_limit: 7G
+    memswap_limit: 7G
     tmpfs:
-      - "/tmp:size=1024m,mode=1777"
+      - "/tmp:size=512m,mode=1777"
     environment:
       - HOME=/tmp
       - XDG_CACHE_HOME=/tmp/cache
@@ -60,7 +61,10 @@ services:
       - WHISPER_FP16=true
       - WHISPER_BEAM_SIZE=1
       - WHISPER_CONDITION_ON_PREVIOUS_TEXT=false
-      - WHISPER_TORCH_COMPILE=true
+      - WHISPER_TORCH_COMPILE=false
+      - WHISPER_DEVICE=cuda
+      - IV_MIN_HOST_AVAILABLE_MB=${IV_MIN_HOST_AVAILABLE_MB:-8192}
+      - IV_MIN_CGROUP_AVAILABLE_MB=${IV_MIN_CGROUP_AVAILABLE_MB:-768}
       - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
       - VRAM_THRESHOLD_FREE_MB=1536
       - ROCR_VISIBLE_DEVICES=0
@@ -70,11 +74,12 @@ services:
     deploy:
       resources:
         limits:
-          memory: 5G
-          cpus: "4"
+          memory: 7G
+          cpus: "3.5"
     security_opt:
       - no-new-privileges:true
-    shm_size: "2g"
+    shm_size: "512m"
+    pids_limit: 128
     devices:
       - /dev/kfd
       - "${IV_RENDER_NODE:-/dev/dri/renderD128}:${IV_RENDER_NODE:-/dev/dri/renderD128}"
