@@ -63,7 +63,6 @@ services:
       - WHISPER_CONDITION_ON_PREVIOUS_TEXT=false
       - WHISPER_TORCH_COMPILE=false
       - WHISPER_DEVICE=cuda
-      - WHISPER_DEVICE=cuda
       - IV_MIN_HOST_AVAILABLE_MB=${IV_MIN_HOST_AVAILABLE_MB:-8192}
       - IV_MIN_CGROUP_AVAILABLE_MB=${IV_MIN_CGROUP_AVAILABLE_MB:-768}
       - IV_SHARED_GPU_MEMORY=${IV_SHARED_GPU_MEMORY:-true}
@@ -81,7 +80,6 @@ services:
     security_opt:
       - no-new-privileges:true
     shm_size: "512m"
-    pids_limit: 128
     devices:
       - /dev/kfd
       - "${IV_RENDER_NODE:-/dev/dri/renderD128}:${IV_RENDER_NODE:-/dev/dri/renderD128}"
