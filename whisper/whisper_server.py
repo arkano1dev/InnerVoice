@@ -15,7 +15,11 @@ logger = logging.getLogger(__name__)
 
 model_size = os.getenv("WHISPER_MODEL", "medium")
 engine = os.environ.get("WHISPER_ENGINE", "openai-whisper")
-device = os.getenv("WHISPER_DEVICE","cuda")
+device = os.getenv("WHISPER_DEVICE", "cuda").strip().lower()
+if device != "cuda":
+    raise RuntimeError("This ROCm production worker requires GPU inference; CPU fallback is disabled")
+if engine != "faster-whisper":
+    raise RuntimeError("This production profile requires the configured Faster-Whisper engine")
 weights = os.environ.get("WHISPER_LOCAL_WEIGHTS")
 if not weights or not os.path.exists(weights):
     raise ValueError("Mount a trusted local model and configure WHISPER_LOCAL_WEIGHTS")
