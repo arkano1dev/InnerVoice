@@ -154,6 +154,7 @@ def check_vram_available():
         min_host_available_mb=MIN_HOST_AVAILABLE_MB,
         min_cgroup_available_mb=MIN_CGROUP_AVAILABLE_MB,
         min_rocm_free_mb=VRAM_THRESHOLD_FREE_MB,
+        shared_gpu_memory=os.getenv("IV_SHARED_GPU_MEMORY", "false").lower() in ("1", "true", "yes"),
     )
 
 
